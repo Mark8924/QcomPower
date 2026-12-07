@@ -352,6 +352,10 @@ __declspec(dllimport) NTSTATUS WmiCompleteRequest(PDEVICE_OBJECT, PIRP, NTSTATUS
 static void mem_zero(void *p, size_t n) { uint8_t *b = (uint8_t *)p; for (size_t i = 0; i < n; i++) b[i] = 0; }
 static void mem_copy(void *d, const void *s, size_t n) { uint8_t *a = (uint8_t *)d; const uint8_t *b = (const uint8_t *)s; for (size_t i = 0; i < n; i++) a[i] = b[i]; }
 
+#ifndef QCOMPWR_VERBOSE_LOG
+#define QCOMPWR_VERBOSE_LOG 0
+#endif
+
 static void pwr_log(const char *msg) {
     UNICODE_STRING path;
     RtlInitUnicodeString(&path, L"\\??\\C:\\Users\\Public\\winsheng_pwr.log");
@@ -641,9 +645,16 @@ static VOID ApplyBattmgrSnapshot(PWR_EXT *ext, const WINSHENG_BATTMGR_SNAPSHOT *
         (void)BatteryClassStatusNotify(cls);
     }
     (*logCount)++;
+#if QCOMPWR_VERBOSE_LOG
     if (logNow || ((*logCount % 12U) == 0U)) {
         pwr_log_snapshot(snap, outPs, outRem, outFull, outRate);
     }
+#else
+    (void)logNow;
+    if (firstReal) {
+        pwr_log_snapshot(snap, outPs, outRem, outFull, outRate);
+    }
+#endif
 }
 
 static VOID PwrWorker(PVOID ctx) {
@@ -688,8 +699,10 @@ static VOID PwrWorker(PVOID ctx) {
 }
 
 static NTSTATUS PwrQueryTag(PVOID ctx, PULONG tag) {
+#if QCOMPWR_VERBOSE_LOG
     static volatile LONG logged = 0;
     if (!__atomic_exchange_n(&logged, 1, __ATOMIC_ACQ_REL)) pwr_log("WinQcomPower: cb QueryTag\r\n");
+#endif
     PWR_EXT *ext = (PWR_EXT *)ctx;
     if (!ext || !tag) return STATUS_INVALID_PARAMETER;
     KeWaitForSingleObject(&ext->StateLock, Executive, KernelMode, FALSE, NULL);
@@ -701,8 +714,10 @@ static NTSTATUS PwrQueryTag(PVOID ctx, PULONG tag) {
 
 static NTSTATUS PwrQueryInfo(PVOID ctx, ULONG tag, BATTERY_QUERY_INFORMATION_LEVEL level,
                              LONG atRate, PVOID buf, ULONG len, PULONG returned) {
+#if QCOMPWR_VERBOSE_LOG
     static volatile LONG logged = 0;
     if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 4) pwr_log_hex("WinQcomPower: cb QueryInfo lv/len=", (uint32_t)level, len);
+#endif
     PWR_EXT *ext = (PWR_EXT *)ctx;
     if (returned) *returned = 0;
     if (!ext || !returned) return STATUS_INVALID_PARAMETER;
@@ -782,8 +797,10 @@ static NTSTATUS PwrSetInfo(PVOID ctx, ULONG tag, BATTERY_SET_INFORMATION_LEVEL l
 }
 
 static NTSTATUS PwrQueryStatus(PVOID ctx, ULONG tag, PBATTERY_STATUS out) {
+#if QCOMPWR_VERBOSE_LOG
     static volatile LONG logged = 0;
     if (!__atomic_exchange_n(&logged, 1, __ATOMIC_ACQ_REL)) pwr_log("WinQcomPower: cb QueryStatus\r\n");
+#endif
     PWR_EXT *ext = (PWR_EXT *)ctx;
     if (out) mem_zero(out, sizeof(*out));
     if (!ext || !out) return STATUS_INVALID_PARAMETER;
@@ -799,8 +816,10 @@ static NTSTATUS PwrQueryStatus(PVOID ctx, ULONG tag, PBATTERY_STATUS out) {
 }
 
 static NTSTATUS PwrSetNotify(PVOID ctx, ULONG tag, PBATTERY_NOTIFY notify) {
+#if QCOMPWR_VERBOSE_LOG
     static volatile LONG logged = 0;
     if (!__atomic_exchange_n(&logged, 1, __ATOMIC_ACQ_REL)) pwr_log("WinQcomPower: cb SetNotify\r\n");
+#endif
     PWR_EXT *ext = (PWR_EXT *)ctx;
     if (!ext || !notify) return STATUS_INVALID_PARAMETER;
     KeWaitForSingleObject(&ext->StateLock, Executive, KernelMode, FALSE, NULL);
@@ -895,7 +914,7 @@ static NTSTATUS PwrPnp(PDEVICE_OBJECT fdo, PIRP irp) {
     if (minor == IRP_MN_START_DEVICE) {
         NTSTATUS st = SendSync(ext->LowerDevice, irp);
         if (NT_SUCCESS(st)) {
-            pwr_log("=== QcomPower v2.1.3.0 StartDevice (mainline XIAOMI_BATTMGR_SM8550 + UniXNU#174 + battc.sys) ===\r\n");
+            pwr_log("=== QcomPower v2.1.4.0 StartDevice (mainline XIAOMI_BATTMGR_SM8550 + UniXNU#174 + battc.sys) ===\r\n");
             __atomic_store_n(&ext->Stopping, 0, __ATOMIC_RELEASE);
             KeInitializeEvent(&ext->WakeEvent, SynchronizationEvent, FALSE);
             if (!ext->StopLockInited) {
@@ -973,7 +992,7 @@ static NTSTATUS PwrPnp(PDEVICE_OBJECT fdo, PIRP irp) {
                         ZwClose(hTh);
                     }
                 }
-                pwr_log_hex("QcomPower v2.1.3.0: battc OK wmi/cb=", ext->WmiRegistered ? 1u : 0u, ext->BattCbReg ? 1u : 0u);
+                pwr_log_hex("QcomPower v2.1.4.0: battc OK wmi/cb=", ext->WmiRegistered ? 1u : 0u, ext->BattCbReg ? 1u : 0u);
             } else {
                 pwr_log_hex("QcomPower: BatteryClassInitializeDevice FAIL", (uint32_t)st, 0);
             }
@@ -1035,11 +1054,13 @@ static NTSTATUS PwrDeviceControl(PDEVICE_OBJECT fdo, PIRP irp) {
          * re-send the IOCTL on the same stack until kernel stack overflow (0x2B).
          * Complete non-battery IOCTLs directly with STATUS_NOT_SUPPORTED instead.
          */
+#if QCOMPWR_VERBOSE_LOG
         static volatile LONG unsup_logged = 0;
         if (__atomic_fetch_add(&unsup_logged, 1, __ATOMIC_RELAXED) < 6) {
             ULONG code = irp->CurrentStackLocation->Parameters.DeviceIoControl.IoControlCode;
             pwr_log_hex("WinQcomPower: unsup IOCTL completed C00000BB code=", code, 0u);
         }
+#endif
         irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
         irp->IoStatus.Information = 0;
         IofCompleteRequest(irp, IO_NO_INCREMENT);
@@ -1051,8 +1072,10 @@ static NTSTATUS PwrDeviceControl(PDEVICE_OBJECT fdo, PIRP irp) {
 }
 
 static NTSTATUS PwrSystemControl(PDEVICE_OBJECT fdo, PIRP irp) {
+#if QCOMPWR_VERBOSE_LOG
     static volatile LONG logged = 0;
     if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 2) pwr_log_hex("WinQcomPower: cb SysCtrl mn=", irp->CurrentStackLocation->MinorFunction, 0);
+#endif
     PWR_EXT *ext = (PWR_EXT *)fdo->DeviceExtension;
     NTSTATUS st = IoAcquireRemoveLockEx(&ext->RemoveLock, irp, "wpwr", 1, sizeof(IO_REMOVE_LOCK));
     if (!NT_SUCCESS(st)) { irp->IoStatus.Status = st; irp->IoStatus.Information = 0; IofCompleteRequest(irp, IO_NO_INCREMENT); return st; }
