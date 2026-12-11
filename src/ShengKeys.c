@@ -338,17 +338,17 @@ static VOID KeysWorkRoutine(PDEVICE_OBJECT Dev, PVOID Ctx) {
     ExReleaseRundownProtection(&ext->rundown);
 }
 
-/* GUID_LOW_POWER_EPOCH = {81cd32e0-7833-44f3-8737-7081f38d1f70} */
-static const uint8_t g_KeysGuidLowPowerEpoch[16] = {
-    0xE0, 0x32, 0xCD, 0x81, 0x33, 0x78, 0xF3, 0x44,
-    0x87, 0x37, 0x70, 0x81, 0xF3, 0x8D, 0x1F, 0x70
+/* GUID_CONSOLE_DISPLAY_STATE = {6fe69556-704a-47a0-8f24-c28d936fda47} (0=all displays off / Modern Standby, 1=on, 2=dim) */
+static const uint8_t g_KeysGuidConsoleDisplayState[16] = {
+    0x56, 0x95, 0xE6, 0x6F, 0x4A, 0x70, 0xA0, 0x47,
+    0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47
 };
 
-static NTSTATUS NTAPI KeysLowPowerEpochCb(const void *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
+static NTSTATUS NTAPI KeysDisplayStateCb(const void *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
     (void)SettingGuid;
     KEYS_EXT *ext = (KEYS_EXT *)Context;
     if (!ext || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
-    LONG entering = (*(const ULONG *)Value != 0U) ? 1L : 0L;
+    LONG entering = (*(const ULONG *)Value == 0U) ? 1L : 0L;
     LONG prev = __atomic_exchange_n(&ext->in_s0ix, entering, __ATOMIC_ACQ_REL);
     if (prev != entering && entering == 0L) {
         KeSetEvent(&ext->wd_wake_ev, IO_NO_INCREMENT, FALSE);
@@ -547,7 +547,7 @@ static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext)
     KeInitializeEvent(&ext->stop_ev, NotificationEvent, FALSE);
     KeInitializeEvent(&ext->wd_wake_ev, SynchronizationEvent, FALSE);
     __atomic_store_n(&ext->in_s0ix, 0L, __ATOMIC_RELEASE);
-    (void)PoRegisterPowerSettingCallback(Dev, g_KeysGuidLowPowerEpoch, KeysLowPowerEpochCb, ext, &ext->lpe_cb_handle);
+    (void)PoRegisterPowerSettingCallback(Dev, g_KeysGuidConsoleDisplayState, KeysDisplayStateCb, ext, &ext->lpe_cb_handle);
     HANDLE th = NULL;
     if (NT_SUCCESS(PsCreateSystemThread(&th, 0x001FFFFFUL, NULL, NULL, NULL, KeysWatchdogThread, ext)) && th) {
         (void)ObReferenceObjectByHandle(th, 0x001FFFFFUL, NULL, KernelMode, &ext->wd_thread, NULL);
