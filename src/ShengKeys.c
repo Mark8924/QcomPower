@@ -135,7 +135,10 @@ typedef struct _KEYS_EXT {
     volatile ULONG isr_latched_gpio;
     uint32_t       pdc_ver;
     KEVENT         stop_ev;
+    KEVENT         wd_wake_ev;
     PVOID          wd_thread;
+    PVOID          lpe_cb_handle;
+    volatile LONG  in_s0ix;
     uint8_t        pending_ring[8][2];
     volatile ULONG pending_head;
     volatile ULONG pending_tail;
@@ -335,14 +338,36 @@ static VOID KeysWorkRoutine(PDEVICE_OBJECT Dev, PVOID Ctx) {
     ExReleaseRundownProtection(&ext->rundown);
 }
 
+/* GUID_LOW_POWER_EPOCH = {81cd32e0-7833-44f3-8737-7081f38d1f70} */
+static const uint8_t g_KeysGuidLowPowerEpoch[16] = {
+    0xE0, 0x32, 0xCD, 0x81, 0x33, 0x78, 0xF3, 0x44,
+    0x87, 0x37, 0x70, 0x81, 0xF3, 0x8D, 0x1F, 0x70
+};
+
+static NTSTATUS NTAPI KeysLowPowerEpochCb(const void *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
+    (void)SettingGuid;
+    KEYS_EXT *ext = (KEYS_EXT *)Context;
+    if (!ext || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
+    LONG entering = (*(const ULONG *)Value != 0U) ? 1L : 0L;
+    LONG prev = __atomic_exchange_n(&ext->in_s0ix, entering, __ATOMIC_ACQ_REL);
+    if (prev != entering && entering == 0L) {
+        KeSetEvent(&ext->wd_wake_ev, IO_NO_INCREMENT, FALSE);
+    }
+    return STATUS_SUCCESS;
+}
+
 static VOID NTAPI KeysWatchdogThread(PVOID Context) {
     KEYS_EXT *ext = (KEYS_EXT *)Context;
     LARGE_INTEGER interval;
-    interval.QuadPart = -40000000LL; /* 4-second zero-overhead SPMI/PDC health guard */
+    interval.QuadPart = -40000000LL; /* 4-second SPMI/PDC health guard (0 Hz during S0ix) */
     while (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) == 0) {
-        NTSTATUS wt = KeWaitForSingleObject(&ext->stop_ev, Executive, KernelMode, FALSE, &interval);
-        if (wt == STATUS_SUCCESS || __atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) != 0)
+        BOOLEAN in_s0ix = (__atomic_load_n(&ext->in_s0ix, __ATOMIC_ACQUIRE) != 0);
+        (void)KeWaitForSingleObject(&ext->wd_wake_ev, Executive, KernelMode, FALSE,
+                                    in_s0ix ? NULL : &interval);
+        if (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) != 0)
             break;
+        if (__atomic_load_n(&ext->in_s0ix, __ATOMIC_ACQUIRE) != 0)
+            continue;
         if (!ext->chn_va || !ext->pdc_va || !ext->irq_obj)
             continue;
         if (__atomic_load_n(&ext->work_queued, __ATOMIC_ACQUIRE) != 0)
@@ -520,6 +545,9 @@ static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext)
     }
     hid_enable_read(&ext->read);
     KeInitializeEvent(&ext->stop_ev, NotificationEvent, FALSE);
+    KeInitializeEvent(&ext->wd_wake_ev, SynchronizationEvent, FALSE);
+    __atomic_store_n(&ext->in_s0ix, 0L, __ATOMIC_RELEASE);
+    (void)PoRegisterPowerSettingCallback(Dev, g_KeysGuidLowPowerEpoch, KeysLowPowerEpochCb, ext, &ext->lpe_cb_handle);
     HANDLE th = NULL;
     if (NT_SUCCESS(PsCreateSystemThread(&th, 0x001FFFFFUL, NULL, NULL, NULL, KeysWatchdogThread, ext)) && th) {
         (void)ObReferenceObjectByHandle(th, 0x001FFFFFUL, NULL, KernelMode, &ext->wd_thread, NULL);
@@ -531,8 +559,13 @@ static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext)
 
 static VOID KeysStop(KEYS_EXT *ext) {
     __atomic_store_n(&ext->stopping, 1, __ATOMIC_RELEASE);
+    if (ext->lpe_cb_handle) {
+        PoUnregisterPowerSettingCallback(ext->lpe_cb_handle);
+        ext->lpe_cb_handle = NULL;
+    }
     if (ext->wd_thread) {
         KeSetEvent(&ext->stop_ev, 0, FALSE);
+        KeSetEvent(&ext->wd_wake_ev, 0, FALSE);
         (void)KeWaitForSingleObject(ext->wd_thread, Executive, KernelMode, FALSE, NULL);
         ObDereferenceObject(ext->wd_thread);
         ext->wd_thread = NULL;

@@ -691,9 +691,11 @@ static VOID PwrWorker(PVOID ctx) {
             ExNotifyCallback(ext->ReqCbObj, (PVOID)(ULONG_PTR)1U, NULL);
         }
 
+        /* Once initial real snapshot arrives, QcomAudio pushes every update via
+         * \Callback\WinShengBattmgr -> KeSetEvent(&ext->WakeEvent), so wait infinitely (0 Hz idle). */
         LARGE_INTEGER wait;
-        wait.QuadPart = hasReal ? -150000000LL : -20000000LL; /* 2s until first real sync, then 15s idle */
-        KeWaitForSingleObject(&ext->WakeEvent, Executive, KernelMode, FALSE, &wait);
+        wait.QuadPart = -20000000LL; /* 2s retry only until first real sync */
+        KeWaitForSingleObject(&ext->WakeEvent, Executive, KernelMode, FALSE, hasReal ? NULL : &wait);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
